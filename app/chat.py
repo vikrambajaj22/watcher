@@ -24,7 +24,7 @@ from app.tmdb_client import get_metadata, search_multi, search_persons
 from app.watchlist_sync import add_to_watchlist, remove_from_watchlist
 from app.will_like import WillLikeError, compute_will_like
 from app.utils.logger import get_logger
-from app.utils.openai_client import get_openai_client
+from app.utils.openai_client import get_openai_json_response
 from app.utils.prompt_registry import PromptRegistry
 
 logger = get_logger(__name__)
@@ -423,6 +423,10 @@ def _get_llm() -> Any:
     if _llm_with_tools is None:
         llm = ChatOpenAI(
             model=settings.CHAT_MODEL,
+            use_responses_api=True,
+            output_version="responses/v1",
+            reasoning={"effort": settings.CHAT_REASONING_EFFORT},
+            store=False,
             api_key=settings.OPENAI_API_KEY,
             base_url=settings.OPENAI_API_BASE_URL or None,
         )
@@ -459,14 +463,13 @@ def _verify_node(state: State) -> Dict[str, Any]:
     try:
         template = _registry.load_prompt_template("verify", 1)
         prompt = template.render(user=ctx["user"], tools=ctx["tools"][:4000], answer=ctx["answer"])
-        resp = get_openai_client().chat.completions.create(
+        resp = get_openai_json_response(
             model=settings.CHAT_VERIFY_MODEL,
             messages=[{"role": "user", "content": prompt}],
             temperature=0.0,
-            max_tokens=120,
-            response_format={"type": "json_object"},
+            max_output_tokens=120,
         )
-        result = json.loads(resp.choices[0].message.content or "{}")
+        result = json.loads(resp)
     except Exception as e:
         logger.warning("verify node failed, accepting answer: %s", repr(e))
         return {"revised": True}

@@ -5,15 +5,15 @@ from typing import Any, Dict, List
 
 from cachetools import TTLCache
 
+from app.config.settings import settings
 from app.dao.history import get_watch_history
 from app.schemas.api import TasteProfile
-from app.utils.openai_client import get_openai_client
+from app.utils.openai_client import get_openai_json_response
 from app.utils.logger import get_logger
 from app.utils.prompt_registry import PromptRegistry
 
 logger = get_logger(__name__)
 
-TASTE_PROFILE_MODEL = "gpt-4.1-nano"
 _registry = PromptRegistry("app/prompts/taste_profile")
 _CACHE: TTLCache = TTLCache(maxsize=4, ttl=3600)
 
@@ -65,15 +65,13 @@ def compute_taste_profile() -> TasteProfile:
     template = _registry.load_prompt_template("generate", 1)
     prompt = template.render(history_count=len(history), history_text=history_text)
 
-    client = get_openai_client()
-    resp = client.chat.completions.create(
-        model=TASTE_PROFILE_MODEL,
+    resp = get_openai_json_response(
+        model=settings.LLM_MODEL,
         messages=[{"role": "user", "content": prompt}],
         temperature=0.2,
-        max_tokens=300,
-        response_format={"type": "json_object"},
+        max_output_tokens=300,
     )
-    content = resp.choices[0].message.content or "{}"
+    content = resp
     try:
         result = json.loads(content)
     except Exception:

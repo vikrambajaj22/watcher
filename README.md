@@ -124,6 +124,37 @@ pip install -r requirements.txt
 
 This profile is shared: Will I Like? uses it as context instead of raw history, and the Recommendations picker uses it to select and reason about candidates. The Taste Profile page in the UI displays it directly.
 
+### LLM configuration
+
+All LLM calls use the OpenAI **Responses API**, including LangChain chat tools.
+The default model is `gpt-6-luna`, with reasoning disabled for low latency and cost.
+JSON calls use `text.format`; chat preserves LangGraph tool execution and SSE events.
+Response storage is disabled; conversation state remains in the existing in-memory checkpointer.
+
+Override in `.env` as needed:
+
+```env
+LLM_MODEL=gpt-6-luna
+LLM_REASONING_EFFORT=none
+CHAT_MODEL=gpt-6-luna
+CHAT_REASONING_EFFORT=none
+CHAT_VERIFY_MODEL=gpt-6-luna
+```
+
+`LLM_MODEL` covers planning, picking, taste profiles, discovery filters, keywords, and
+Will I Like. `CHAT_VERIFY_MODEL` uses `LLM_REASONING_EFFORT`.
+With reasoning enabled, JSON calls omit temperature. Output token limits include
+reasoning tokens, so increase those limits if enabling reasoning for JSON tasks.
+Model overrides must support Responses and the configured reasoning effort.
+Existing environment overrides take precedence over these defaults.
+
+Model review (2026-11-12): GPT-4.1 nano retired October 23, 2026; GPT-4.1 mini is
+scheduled to retire January 14, 2027. Luna Standard short-context pricing is
+$0.10 / 1M input tokens and $0.50 / 1M output tokens.
+See [OpenAI model documentation](https://developers.openai.com/api/docs/models/gpt-6-luna),
+[pricing](https://developers.openai.com/api/docs/pricing), and
+[deprecations](https://developers.openai.com/api/docs/deprecations).
+
 ### LLM Recommendation Flow
 
 The `/recommend/tmdb/{media_type}` endpoint:
@@ -131,7 +162,7 @@ The `/recommend/tmdb/{media_type}` endpoint:
 1. **Taste Planner** (`taste_planner_v1.jinja2`):
    - Input: ranked watch history + media type scope
    - Output: `discover_queries` (structured TMDB params)
-   - Model: `gpt-4.1-nano`
+   - Model: `gpt-6-luna`
 
 2. **Candidate Fetch** (three sources, all merged via RRF):
    - **Genre discover** — planner's `discover_queries` hit TMDB `/discover/{movie|tv}` with genre IDs, date ranges, vote thresholds
@@ -141,7 +172,7 @@ The `/recommend/tmdb/{media_type}` endpoint:
 3. **Picker** (`tmdb_picker_v1.jinja2`):
    - Input: shared taste profile text + candidate list (with overviews)
    - Output: picks with thematic reasoning
-   - Model: `gpt-4.1-nano`
+   - Model: `gpt-6-luna`
 
 4. **Return**: Top N recommendations (id, title, overview, poster, reasoning)
 
@@ -184,7 +215,7 @@ The `/recommend/tmdb/{media_type}` endpoint:
 - `POST /will-like` — **Will I Like?** — LLM scores 0–100% likelihood using the shared taste profile, TTL-cached 1h
 - `POST /discover/describe` — **Discover by description** — natural language → LLM filter extraction → TMDB Discover; optional `media_type` body field (`movie`/`tv`/`both`) overrides LLM inference; genres joined with OR for broader results; excludes watched titles, TTL-cached 1h
 - `GET /history/actor?name=` — **Actor search** — TMDB person lookup → combined credits cross-referenced with watch history
-- `POST /chat` — **Chat** — LangGraph SSE stream; accepts `{ thread_id, message }`; streams `tool_start`, `tool_result`, `message`, `done` events; agent model `CHAT_MODEL` (default `gpt-4.1-mini`), self-correction judge `CHAT_VERIFY_MODEL` (default `gpt-4.1-nano`)
+- `POST /chat` — **Chat** — LangGraph SSE stream; accepts `{ thread_id, message }`; streams `tool_start`, `tool_result`, `message`, `done` events; agent model `CHAT_MODEL` (default `gpt-6-luna`), self-correction judge `CHAT_VERIFY_MODEL` (default `gpt-6-luna`)
 
 ### Maintenance (requires `ADMIN_API_KEY` if set)
 
@@ -294,8 +325,11 @@ Key environment variables:
 | `MONGODB_URI` | MongoDB connection string |
 | `MONGODB_DB_NAME` | MongoDB database name |
 | `ADMIN_API_KEY` | Optional: require this header on admin/recommend/chat routes |
-| `CHAT_MODEL` | Optional: chat agent model (default `gpt-4.1-mini`) |
-| `CHAT_VERIFY_MODEL` | Optional: chat self-correction judge model (default `gpt-4.1-nano`) |
+| `LLM_MODEL` | Optional: JSON task model (default `gpt-6-luna`) |
+| `LLM_REASONING_EFFORT` | Optional: reasoning for JSON tasks and chat verification (default `none`) |
+| `CHAT_REASONING_EFFORT` | Optional: chat reasoning (default `none`) |
+| `CHAT_MODEL` | Optional: chat agent model (default `gpt-6-luna`) |
+| `CHAT_VERIFY_MODEL` | Optional: chat self-correction judge model (default `gpt-6-luna`) |
 | `TRAKT_MOVIE_LIST_ID` | Trakt custom list slug for movie watchlist (default: `watchlist-movies`) |
 | `TRAKT_TV_LIST_ID` | Trakt custom list slug for TV watchlist (default: `watchlist-shows`) |
 | `WATCHER_CORS_ORIGINS` | Comma-separated allowed origins (default: localhost:8501) |

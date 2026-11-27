@@ -3,17 +3,17 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from cachetools import TTLCache
 
+from app.config.settings import settings
 from app.dao.history import get_watch_history
 from app.schemas.api import DescribeResponse, DiscoverFilters, DiscoverItem
 from app.tmdb_discover import _RRF_K, _api_get, discover, get_genre_list
 from app.utils.logger import get_logger
-from app.utils.openai_client import get_openai_client
+from app.utils.openai_client import get_openai_json_response
 from app.utils.prompt_registry import PromptRegistry
 
 logger = get_logger(__name__)
 
 _DESCRIBE_CACHE: TTLCache = TTLCache(maxsize=128, ttl=3600)
-_MODEL = "gpt-4.1-nano"
 _registry = PromptRegistry("app/prompts/discover")
 
 
@@ -30,16 +30,14 @@ def _extract_filters(query: str) -> DiscoverFilters:
     valid_genres = ", ".join(sorted(set(movie_genres + tv_genres)))
     template = _registry.load_prompt_template("extract_filters", 1)
     prompt = template.render(query=query, valid_genres=valid_genres)
-    client = get_openai_client()
-    resp = client.chat.completions.create(
-        model=_MODEL,
+    resp = get_openai_json_response(
+        model=settings.LLM_MODEL,
         messages=[{"role": "user", "content": prompt}],
         temperature=0.0,
-        max_tokens=300,
-        response_format={"type": "json_object"},
+        max_output_tokens=300,
     )
     try:
-        data = json.loads(resp.choices[0].message.content or "{}")
+        data = json.loads(resp)
         return DiscoverFilters.model_validate(data)
     except Exception:
         return DiscoverFilters()

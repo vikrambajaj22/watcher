@@ -7,6 +7,7 @@ import math
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from app.config.settings import settings
 from app.dao.history import get_watch_history
 from app.taste_profile import get_taste_text
 from app.schemas.recommendations.recommendations import (
@@ -22,13 +23,10 @@ from app.tmdb_discover import (
     resolve_genre_ids,
 )
 from app.utils.logger import get_logger
-from app.utils.openai_client import get_openai_chat_completion
+from app.utils.openai_client import get_openai_json_response
 from app.utils.prompt_registry import PromptRegistry
 
 logger = get_logger(__name__)
-
-PLANNER_MODEL = "gpt-4.1-nano"
-PICKER_MODEL = "gpt-4.1-nano"
 
 
 def _history_key(item: Dict[str, Any]) -> Optional[Tuple[int, str]]:
@@ -142,12 +140,11 @@ def _run_planner(
         history_lines=history_lines[:40],
         genre_ids=genre_ids,
     )
-    response = get_openai_chat_completion(
-        PLANNER_MODEL,
+    response = get_openai_json_response(
+        settings.LLM_MODEL,
         messages=[{"role": "user", "content": prompt}],
-        response_format={"type": "json_object"},
     )
-    return _parse_planner_json(response.choices[0].message.content)
+    return _parse_planner_json(response)
 
 
 def _fetch_candidates(
@@ -220,12 +217,11 @@ def _pick_recommendations(
         taste_profile=taste_profile,
         candidates_formatted=_format_candidates_for_picker(candidates),
     )
-    response = get_openai_chat_completion(
-        PICKER_MODEL,
+    response = get_openai_json_response(
+        settings.LLM_MODEL,
         messages=[{"role": "user", "content": prompt}],
-        response_format={"type": "json_object"},
     )
-    return json.loads(response.choices[0].message.content).get("recommendations") or []
+    return json.loads(response).get("recommendations") or []
 
 
 def _map_picks_to_response(
