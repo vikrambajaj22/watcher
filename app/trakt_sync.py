@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import requests
 
@@ -75,6 +76,85 @@ def _ensure_valid_token():
     except Exception as e:
         logger.error("Error checking/refreshing token: %s", repr(e), exc_info=True)
         # continue anyway - let the API call fail if token is actually invalid
+
+
+
+_METADATA_FIELDS = (
+    "poster_path", "overview", "runtime_minutes", "episode_runtime_minutes",
+    "tmdb_keywords", "genres", "popularity", "vote_average", "total_episodes",
+    "tmdb_season_episode_counts", "tmdb_status", "tmdb_fetched_at",
+)
+_DAY = 86400
+
+
+def _cached_metadata(item):
+    fields = {field: item[field] for field in _METADATA_FIELDS if field in item}
+    if "tmdb_season_episode_counts" not in fields and item.get("season_completion_count"):
+        fields["tmdb_season_episode_counts"] = {
+            season: stats["total_episodes"]
+            for season, stats in item["season_completion_count"].items()
+            if stats.get("total_episodes")
+        }
+    return fields
+
+
+def _sync_metadata(media_type, tmdb_id, previous, now, episodes):
+    cached = _cached_metadata(previous)
+    season_counts = cached.get("tmdb_season_episode_counts") or {}
+    ttl = 30 * _DAY
+    if media_type == "tv" and cached.get("tmdb_status") not in {"Ended", "Canceled"}:
+        ttl = _DAY
+    new_episode = any(
+        episode > season_counts.get(str(season), 0)
+        for season, episode in episodes
+        if season > 0
+    )
+    fetched_at = cached.get("tmdb_fetched_at")
+    if fetched_at is not None and now - fetched_at < ttl and not new_episode:
+        return cached
+
+    try:
+        meta = get_metadata(tmdb_id, media_type=media_type)
+        if not meta:
+            return cached
+        keyword_key = "keywords" if media_type == "movie" else "results"
+        fields = {
+            "poster_path": meta.get("poster_path"),
+            "overview": meta.get("overview", ""),
+            "tmdb_keywords": [
+                k["name"].lower()
+                for k in ((meta.get("keywords") or {}).get(keyword_key) or [])
+                if k.get("name")
+            ],
+            "genres": [g["name"] for g in (meta.get("genres") or []) if g.get("name")],
+            "tmdb_fetched_at": now,
+        }
+        for key in ("popularity", "vote_average"):
+            if meta.get(key) is not None:
+                fields[key] = float(meta[key])
+        if media_type == "movie" and meta.get("runtime"):
+            fields["runtime_minutes"] = int(meta["runtime"])
+        if media_type == "tv":
+            fields["total_episodes"] = meta.get("number_of_episodes")
+            fields["tmdb_status"] = meta.get("status")
+            fields["tmdb_season_episode_counts"] = {
+                str(season["season_number"]): season["episode_count"]
+                for season in (meta.get("seasons") or [])
+                if season.get("season_number") is not None and season.get("episode_count") is not None
+            }
+            runtimes = meta.get("episode_run_time") or []
+            if runtimes:
+                fields["episode_runtime_minutes"] = int(runtimes[0])
+        return fields
+    except Exception as exc:
+        logger.warning("Could not fetch TMDB metadata for %s %s: %r", media_type, tmdb_id, exc)
+        return cached
+
+
+def _apply_metadata(item, metadata):
+    for key, value in metadata.items():
+        if key not in {"poster_path", "overview"} or not item.get(key):
+            item[key] = value
 
 
 def sync_trakt_history():
@@ -206,6 +286,21 @@ def sync_trakt_history():
 
     logger.info("Total unique items from Trakt watched lists: %s", len(unique))
 
+    if not seen_movies and not seen_shows:
+        return
+    current_history = get_watch_history()
+    current_map = {(item.get("media_type"), item.get("id")): item for item in current_history}
+    now = time.time()
+    with ThreadPoolExecutor(max_workers=6) as executor:
+        metadata = {
+            (media_type, tmdb_id): executor.submit(
+                _sync_metadata, media_type, tmdb_id,
+                current_map.get((media_type, tmdb_id), {}), now, entry.get("episodes", {}),
+            )
+            for media_type, entries in (("movie", seen_movies), ("tv", seen_shows))
+            for tmdb_id, entry in entries.items()
+        }
+
     for tmdb_id, movie in seen_movies.items():
         item = movie["item"]
         movie_data = item.copy()
@@ -223,25 +318,7 @@ def sync_trakt_history():
         movie_data["latest_watched_at"] = movie["latest"]
         # for movies, rewatch_engagement = watch_count (they're always 100% completion)
         movie_data["rewatch_engagement"] = float(movie["count"])
-        # enrich poster/overview from TMDB so history display doesn't need the metadata collection
-        try:
-            tmdb_meta = get_metadata(tmdb_id, media_type="movie")
-            if tmdb_meta:
-                if not movie_data.get("poster_path"):
-                    movie_data["poster_path"] = tmdb_meta.get("poster_path")
-                if not movie_data.get("overview"):
-                    movie_data["overview"] = tmdb_meta.get("overview", "")
-                if tmdb_meta.get("runtime"):
-                    movie_data["runtime_minutes"] = int(tmdb_meta["runtime"])
-                kw_raw = (tmdb_meta.get("keywords") or {}).get("keywords") or []
-                movie_data["tmdb_keywords"] = [k["name"].lower() for k in kw_raw if k.get("name")]
-                movie_data["genres"] = [g["name"] for g in (tmdb_meta.get("genres") or []) if g.get("name")]
-                if tmdb_meta.get("popularity") is not None:
-                    movie_data["popularity"] = float(tmdb_meta["popularity"])
-                if tmdb_meta.get("vote_average") is not None:
-                    movie_data["vote_average"] = float(tmdb_meta["vote_average"])
-        except Exception as e:
-            logger.warning("Could not fetch TMDB metadata for movie %s: %s", tmdb_id, repr(e))
+        _apply_metadata(movie_data, metadata["movie", tmdb_id].result())
         all_history.append(movie_data)
 
     for tmdb_id, show in seen_shows.items():
@@ -257,43 +334,9 @@ def sync_trakt_history():
             del show_data["episode"]
         show_data["id"] = tmdb_id
 
-        tmdb_show_id = show_data.get("ids", {}).get("tmdb")
-        total_episodes = None
-        season_episode_counts = {}  # {season: number_of_episodes}
-        if tmdb_show_id:
-            try:
-                meta = get_metadata(tmdb_show_id, media_type="tv")
-                total_episodes = meta.get("number_of_episodes")
-                if not show_data.get("poster_path"):
-                    show_data["poster_path"] = meta.get("poster_path")
-                if not show_data.get("overview"):
-                    show_data["overview"] = meta.get("overview", "")
-                ep_runtimes = meta.get("episode_run_time") or []
-                if ep_runtimes:
-                    show_data["episode_runtime_minutes"] = int(ep_runtimes[0])
-                kw_raw = (meta.get("keywords") or {}).get("results") or []
-                show_data["tmdb_keywords"] = [k["name"].lower() for k in kw_raw if k.get("name")]
-                show_data["genres"] = [g["name"] for g in (meta.get("genres") or []) if g.get("name")]
-                if meta.get("popularity") is not None:
-                    show_data["popularity"] = float(meta["popularity"])
-                if meta.get("vote_average") is not None:
-                    show_data["vote_average"] = float(meta["vote_average"])
-                if meta.get("seasons"):
-                    for season in meta["seasons"]:
-                        if (
-                            season.get("season_number") is not None
-                            and season.get("episode_count") is not None
-                        ):
-                            season_episode_counts[season["season_number"]] = season[
-                                "episode_count"
-                            ]
-            except Exception as e:
-                logger.warning(
-                    "Could not fetch TMDB metadata for show %s: %s",
-                    tmdb_id,
-                    repr(e),
-                    exc_info=True,
-                )
+        _apply_metadata(show_data, metadata["tv", tmdb_id].result())
+        total_episodes = show_data.get("total_episodes")
+        season_episode_counts = show_data.get("tmdb_season_episode_counts") or {}
         watched_episodes = len(show["episodes"])
         show_data["watched_episodes"] = watched_episodes
         show_data["total_episodes"] = total_episodes
@@ -326,7 +369,7 @@ def sync_trakt_history():
         for (season, episode), count in show["episodes"].items():
             season_episode_watches.setdefault(str(season), []).append(count)
         for season, episode_counts in season_episode_watches.items():
-            num_episodes = season_episode_counts.get(int(season))
+            num_episodes = season_episode_counts.get(season)
             if num_episodes:
                 episodes_watched = len(episode_counts)
                 min_watch_count = min(episode_counts) if episode_counts else 0
@@ -356,9 +399,6 @@ def sync_trakt_history():
     logger.info(
         "Total unique movies: %s, unique shows: %s", len(seen_movies), len(seen_shows)
     )
-    if not all_history:
-        return
-    current_history = get_watch_history()
     if not current_history:
         logger.info("No existing watch history found, updating database.")
         store_watch_history(all_history)
@@ -407,25 +447,11 @@ def sync_trakt_history():
             ).encode()
         ).hexdigest()
 
-    current_map = {(i.get("id"), i.get("media_type")): i for i in current_history}
-    runtime_gained = any(
-        (
-            (item.get("media_type") == "movie"
-             and item.get("runtime_minutes") is not None
-             and current_map.get((item.get("id"), "movie"), {}).get("runtime_minutes") is None)
-            or
-            (item.get("media_type") == "tv"
-             and item.get("episode_runtime_minutes") is not None
-             and current_map.get((item.get("id"), "tv"), {}).get("episode_runtime_minutes") is None)
-        )
-        for item in all_history
-    )
-    keywords_gained = any(
-        item.get("tmdb_keywords") is not None
-        and current_map.get((item.get("id"), item.get("media_type")), {}).get("tmdb_keywords") is None
-        for item in all_history
-    )
-    if runtime_gained or keywords_gained or hash_history(all_history) != hash_history(current_history):
+    def metadata_changed(item):
+        previous = current_map.get((item.get("media_type"), item.get("id")), {})
+        return any(item.get(field) != previous.get(field) for field in _METADATA_FIELDS)
+
+    if any(map(metadata_changed, all_history)) or hash_history(all_history) != hash_history(current_history):
         logger.info("Watch history changed or new enrichment fields added, updating database.")
         store_watch_history(all_history)
     else:

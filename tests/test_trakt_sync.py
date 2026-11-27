@@ -15,6 +15,32 @@ class DummyResponse:
 
 
 class TraktSyncTests(unittest.TestCase):
+    def test_metadata_cache_refreshes_for_new_episode_and_keeps_data_on_failure(self):
+        now = 1_000_000
+        cached = {
+            "tmdb_fetched_at": now - 60,
+            "tmdb_status": "Returning Series",
+            "tmdb_season_episode_counts": {"1": 8},
+            "total_episodes": 8,
+        }
+        with patch.object(trakt_sync, "get_metadata") as fetch:
+            self.assertEqual(trakt_sync._sync_metadata("tv", 1, cached, now, [(1, 8)]), cached)
+            fetch.assert_not_called()
+            fetch.side_effect = RuntimeError("TMDB unavailable")
+            self.assertEqual(trakt_sync._sync_metadata("tv", 1, cached, now, [(1, 9)]), cached)
+            fetch.assert_called_once_with(1, media_type="tv")
+
+        with patch.object(trakt_sync, "get_metadata", return_value={
+            "status": "Returning Series",
+            "number_of_episodes": 9,
+            "seasons": [{"season_number": 1, "episode_count": 9}],
+        }) as fetch:
+            refreshed = trakt_sync._sync_metadata("tv", 1, cached, now, [(1, 9)])
+            self.assertEqual(refreshed["total_episodes"], 9)
+            self.assertEqual(refreshed["tmdb_fetched_at"], now)
+            self.assertEqual(trakt_sync._sync_metadata("tv", 1, refreshed, now, [(1, 9)]), refreshed)
+            fetch.assert_called_once()
+
     def test_sync_passes_integer_tmdb_ids_to_watchlist_cleanup(self):
         movies_payload = [
             {
@@ -40,7 +66,7 @@ class TraktSyncTests(unittest.TestCase):
             trakt_sync.requests,
             "get",
             side_effect=[DummyResponse(movies_payload), DummyResponse(shows_payload)],
-        ), patch.object(trakt_sync, "get_watch_history", return_value=[{"id": 1, "media_type": "movie"}]), patch.object(trakt_sync, "store_watch_history"), patch.object(trakt_sync, "get_metadata", return_value={}), patch.object(trakt_sync, "clear_watchlist_items_in_history") as cleanup_mock, patch("app.watchlist_sync.remove_from_watchlist"):
+        ), patch.object(trakt_sync, "get_watch_history", return_value=[{"id": 1, "media_type": "movie"}]), patch.object(trakt_sync, "store_watch_history"), patch.object(trakt_sync, "get_metadata", return_value={}), patch.object(trakt_sync, "clear_watchlist_items_in_history") as cleanup_mock, patch.object(trakt_sync, "remove_watchlist_items_from_trakt", return_value=0):
             trakt_sync.sync_trakt_history()
 
         watched_ids = cleanup_mock.call_args.args[0]
